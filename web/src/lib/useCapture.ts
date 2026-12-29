@@ -107,6 +107,8 @@ export function useCapture(): CaptureState {
   const selectedRef = useRef<number | null>(null);
   selectedRef.current = selectedId;
   const pendingSends = useRef<string[]>([]);
+  const detailSeq = useRef(0);
+  const reloadTimer = useRef<number | undefined>(undefined);
 
   /** `send` on a CONNECTING socket throws InvalidStateError and would kill the whole tree: queue instead. */
   const sendControl = useCallback((payload: unknown) => {
@@ -188,6 +190,42 @@ export function useCapture(): CaptureState {
     setFiltersState((prev) => ({ ...prev, ...next }));
   }, []);
 
+  // The flow list only receives summaries on `flow:update`; fetch the full record
+  // again (headers/body) for the selected row whenever that row changes.
+  const loadDetail = useCallback(
+    (id: number) => {
+      const seq = ++detailSeq.current;
+      fetch(`/api/flows/${id}?lang=${encodeURIComponent(lang)}`)
+        .then((res) => (res.ok ? (res.json() as Promise<Flow>) : null))
+        .then((flow) => {
+          if (!flow || seq !== detailSeq.current || selectedRef.current !== id) return;
+          setDetail(flow);
+          // Keep frames that arrived live while the snapshot was in flight.
+          setFrames((prev) => mergeFrames(prev, flow));
+        })
+        .catch(() => {});
+    },
+    [lang],
+  );
+
+  const scheduleDetailReload = useCallback(
+    (id: number) => {
+      if (reloadTimer.current !== undefined) window.clearTimeout(reloadTimer.current);
+      reloadTimer.current = window.setTimeout(() => {
+        reloadTimer.current = undefined;
+        if (selectedRef.current === id) loadDetail(id);
+      }, 120);
+    },
+    [loadDetail],
+  );
+
+  useEffect(
+    () => () => {
+      if (reloadTimer.current !== undefined) window.clearTimeout(reloadTimer.current);
+    },
+    [],
+  );
+
   // ---- websocket: live flow list + frames for the selected flow -------------
   useEffect(() => {
     let closed = false;
@@ -204,6 +242,7 @@ export function useCapture(): CaptureState {
         pendingSends.current = [];
         for (const text of queued) ws.send(text);
         sendControl({ t: 'select', id: selectedRef.current });
+        if (selectedRef.current !== null) loadDetail(selectedRef.current);
       };
       ws.onclose = () => {
         if (socketRef.current === ws) setConnected(false);
@@ -239,6 +278,7 @@ export function useCapture(): CaptureState {
               return next;
             });
             setDetail((prev) => (prev && prev.id === msg.flow.id ? { ...prev, ...msg.flow } : prev));
+            if (selectedRef.current === msg.flow.id) scheduleDetailReload(msg.flow.id);
             break;
           case 'sse':
             if (selectedRef.current !== msg.id) return;
@@ -273,10 +313,16 @@ export function useCapture(): CaptureState {
       if (retry) window.clearTimeout(retry);
       socketRef.current?.close();
     };
-  }, [sendControl, lang, afterClear]);
+  }, [sendControl, lang, afterClear, loadDetail, scheduleDetailReload]);
 
-  // ---- load the selected flow's full record --------------------------------
+  // ---- select a row on the server + reset the view --------------------------
   useEffect(() => {
+    if (reloadTimer.current !== undefined) {
+      window.clearTimeout(reloadTimer.current);
+      reloadTimer.current = undefined;
+    }
+    // Drop any in-flight fetch for the previous selection.
+    detailSeq.current += 1;
     if (selectedId === null) {
       setDetail(null);
       setFrames({ id: 0, sse: [], ws: [] });
@@ -284,19 +330,15 @@ export function useCapture(): CaptureState {
       return;
     }
     sendControl({ t: 'select', id: selectedId });
-    let cancelled = false;
-    fetch(`/api/flows/${selectedId}?lang=${encodeURIComponent(lang)}`)
-      .then((res) => (res.ok ? (res.json() as Promise<Flow>) : null))
-      .then((flow) => {
-        if (cancelled || !flow) return;
-        setDetail(flow);
-        setFrames({ id: flow.id, sse: flow.sseFrames ?? [], ws: flow.wsFrames ?? [] });
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedId, lang]);
+    setDetail(null);
+    setFrames({ id: selectedId, sse: [], ws: [] });
+  }, [selectedId, sendControl]);
+
+  // ---- load the selected flow's full record (again on language change) ------
+  useEffect(() => {
+    if (selectedId === null) return;
+    loadDetail(selectedId);
+  }, [selectedId, loadDetail]);
 
   const select = useCallback((id: number | null) => setSelectedId(id), []);
 
@@ -363,4 +405,23 @@ function addSse(flow: Flow, frame: SseFrame): Flow {
 
 function addWs(flow: Flow, frame: WsFrame): Flow {
   return { ...flow, wsFrames: [...(flow.wsFrames ?? []), frame], wsCount: (flow.wsCount ?? 0) + 1 };
+}
+
+/** Merge a fresh snapshot with frames that were pushed live while it was loading. */
+function mergeFrames(
+  prev: { id: number; sse: SseFrame[]; ws: WsFrame[] },
+  flow: Flow,
+): { id: number; sse: SseFrame[]; ws: WsFrame[] } {
+  if (prev.id !== flow.id) return { id: flow.id, sse: flow.sseFrames ?? [], ws: flow.wsFrames ?? [] };
+  const sse = new Map<number, SseFrame>();
+  for (const frame of flow.sseFrames ?? []) sse.set(frame.i, frame);
+  for (const frame of prev.sse) sse.set(frame.i, frame);
+  const ws = new Map<string, WsFrame>();
+  for (const frame of flow.wsFrames ?? []) ws.set(`${frame.dir}-${frame.i}`, frame);
+  for (const frame of prev.ws) ws.set(`${frame.dir}-${frame.i}`, frame);
+  return {
+    id: flow.id,
+    sse: [...sse.values()].sort((a, b) => a.i - b.i),
+    ws: [...ws.values()].sort((a, b) => a.ts - b.ts),
+  };
 }

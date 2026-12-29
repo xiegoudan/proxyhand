@@ -154,7 +154,7 @@ export function ReplayDialog({ flow, onClose, onSent }: Props) {
       <DialogContent className="w-[min(960px,calc(100vw-40px))]">
         <DialogTitle className="flex items-center gap-2 px-4 pb-3 pt-4">
           {t('replay.title')}
-          <span className="rounded-md bg-secondary px-1.5 py-0.5 font-mono text-[11px] font-normal text-secondary-foreground">
+          <span className="min-w-0 break-all rounded-md bg-secondary px-1.5 py-0.5 font-mono text-[11px] font-normal text-secondary-foreground">
             {method} {flow.url}
           </span>
         </DialogTitle>

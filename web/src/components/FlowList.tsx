@@ -25,7 +25,9 @@ const COL = 'flow-grid';
  * makes ellipsis land at the start while the text still reads left-to-right.
  */
 function PathCell({ path }: { path: string }) {
-  const p = path || '/';
+  // The list is narrow: hiding the query string keeps the tail of the real
+  // path visible, which is what distinguishes one request from another.
+  const p = (path || '/').replace(/[?#].*$/, '') || '/';
   const cut = p.lastIndexOf('/');
   const head = cut > 0 ? p.slice(0, cut + 1) : '';
   const tail = cut > 0 ? p.slice(cut + 1) : p;

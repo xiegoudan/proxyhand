@@ -58,7 +58,7 @@ function JsonLine({ line, n, onToggle }: { line: Line; n: number; onToggle: (pat
   const comma = line.last ? '' : ',';
   const label = line.kind !== 'close' && line.key !== undefined && (
     <>
-      <span className="jv-key">"{line.key}"</span>
+      <span className="jv-key">{JSON.stringify(line.key)}</span>
       <span className="jv-punct">: </span>
     </>
   );
@@ -112,7 +112,7 @@ function JsonLine({ line, n, onToggle }: { line: Line; n: number; onToggle: (pat
 
 function Value({ value }: { value: unknown }) {
   if (value === null) return <span className="jv-null">null</span>;
-  if (typeof value === 'string') return <span className="jv-str">"{value}"</span>;
+  if (typeof value === 'string') return <span className="jv-str">{JSON.stringify(value)}</span>;
   if (typeof value === 'number') return <span className="jv-num">{String(value)}</span>;
   if (typeof value === 'boolean') return <span className="jv-bool">{String(value)}</span>;
   if (Array.isArray(value)) return <span className="jv-punct">[]</span>;
