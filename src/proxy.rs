@@ -870,9 +870,9 @@ impl Proxy {
         let mut last = String::from("no address returned");
         // getaddrinfo reports EAI_AGAIN for transient resolver hiccups; one quick retry clears most.
         for attempt in 0..2 {
-            match tokio::net::lookup_host((host, port)).await {
+            match lookup_host(host, port).await {
                 Ok(iter) => {
-                    let mut addrs: Vec<SocketAddr> = iter.collect();
+                    let mut addrs: Vec<SocketAddr> = iter;
                     if addrs.is_empty() {
                         break;
                     }
@@ -927,6 +927,110 @@ impl Proxy {
             (std::time::Instant::now(), addrs.to_vec()),
         );
     }
+}
+
+/// Resolves a host for one port, preferring IPv4, with one address family per getaddrinfo call.
+///
+/// A single AF_UNSPEC lookup asks for both A and AAAA. When a name's AAAA query fails with
+/// SERVFAIL (common for CDN/CNAME names without an IPv6 answer), musl's getaddrinfo throws
+/// away the good A result and reports EAI_AGAIN after the resolver timeout, so a musl-built
+/// proxy turns every request to such a host into a 502. A plain A lookup keeps those hosts
+/// reachable; AAAA is only consulted when no IPv4 address comes back. On non-Unix targets the
+/// standard resolver already keeps partial results, so it is used as is.
+async fn lookup_host(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    #[cfg(unix)]
+    {
+        let v4 = lookup_family(host, port, libc::AF_INET).await;
+        if let Ok(addrs) = &v4 {
+            if !addrs.is_empty() {
+                return Ok(addrs.clone());
+            }
+        }
+        let v6 = lookup_family(host, port, libc::AF_INET6).await;
+        if let Ok(addrs) = &v6 {
+            if !addrs.is_empty() {
+                return Ok(addrs.clone());
+            }
+        }
+        match v4 {
+            Err(e) => Err(e),
+            Ok(_) => v6,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map(|addrs| addrs.collect())
+    }
+}
+
+/// getaddrinfo for a single address family, run on the blocking pool.
+#[cfg(unix)]
+async fn lookup_family(host: &str, port: u16, family: libc::c_int) -> io::Result<Vec<SocketAddr>> {
+    use std::ffi::CStr;
+    use std::mem::size_of;
+    use std::net::Ipv4Addr;
+    use std::net::Ipv6Addr;
+
+    let host = host.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let c_host = std::ffi::CString::new(host.as_str())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "host contains a NUL byte"))?;
+        let c_port = std::ffi::CString::new(port.to_string())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "port contains a NUL byte"))?;
+        // SAFETY: addrinfo is a plain C struct; zero is a valid empty hints value.
+        let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+        hints.ai_family = family;
+        hints.ai_socktype = libc::SOCK_STREAM;
+        let mut head: *mut libc::addrinfo = std::ptr::null_mut();
+        // SAFETY: all pointers are valid for the duration of the call.
+        let rc = unsafe { libc::getaddrinfo(c_host.as_ptr(), c_port.as_ptr(), &hints, &mut head) };
+        if rc != 0 {
+            // SAFETY: gai_strerror returns a static NUL-terminated string for any error code.
+            let message = unsafe { CStr::from_ptr(libc::gai_strerror(rc)) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(io::Error::other(message));
+        }
+        let mut addrs = Vec::new();
+        let mut cur = head;
+        while !cur.is_null() {
+            // SAFETY: nodes returned by getaddrinfo are valid until freeaddrinfo.
+            let ai = unsafe { &*cur };
+            let addr = if ai.ai_family == libc::AF_INET
+                && ai.ai_addrlen as usize >= size_of::<libc::sockaddr_in>()
+            {
+                // SAFETY: ai_family says this is a sockaddr_in of at least that size.
+                let sin = unsafe { &*(ai.ai_addr as *const libc::sockaddr_in) };
+                Some(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))),
+                    u16::from_be(sin.sin_port),
+                ))
+            } else if ai.ai_family == libc::AF_INET6
+                && ai.ai_addrlen as usize >= size_of::<libc::sockaddr_in6>()
+            {
+                // SAFETY: ai_family says this is a sockaddr_in6 of at least that size.
+                let sin6 = unsafe { &*(ai.ai_addr as *const libc::sockaddr_in6) };
+                Some(SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)),
+                    u16::from_be(sin6.sin6_port),
+                ))
+            } else {
+                None
+            };
+            if let Some(addr) = addr {
+                addrs.push(addr);
+            }
+            // SAFETY: ai_next is either null or another node owned by head.
+            cur = unsafe { (*cur).ai_next };
+        }
+        // SAFETY: head came from a successful getaddrinfo call.
+        unsafe { libc::freeaddrinfo(head) };
+        Ok(addrs)
+    })
+    .await
+    .map_err(|e| io::Error::other(format!("DNS task failed: {e}")))?
 }
 
 /// Connects to the first address that answers; each attempt is bounded so one black hole cannot
